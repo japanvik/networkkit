@@ -127,6 +127,7 @@ DEFAULT_CONFIG = {
     "data_dir": str(Path.home() / ".local" / "share" / "networkkit"),
     "log_level": "INFO",
     "federation_peers": [],  # list of HTTP URLs for federated buses
+    "federation_local_agents": [],  # agent names to always pull from peers (survives TTL expiry)
 }
 
 
@@ -155,6 +156,10 @@ def load_config() -> dict[str, Any]:
             cfg["federation_peers"] = file_cfg["federation_peers"]
         elif "federation_peers" in server:
             cfg["federation_peers"] = server["federation_peers"]
+        if "federation_local_agents" in file_cfg:
+            cfg["federation_local_agents"] = file_cfg["federation_local_agents"]
+        elif "federation_local_agents" in server:
+            cfg["federation_local_agents"] = server["federation_local_agents"]
         logger.info("Config loaded from %s", path)
     # Env overrides
     for k, env_key in [("host", "NETWORKKIT_HOST"), ("port", "NETWORKKIT_PORT"),
@@ -270,8 +275,12 @@ class ScheduleEntry(BaseModel):
     message_type: str = "SYSTEM"
     content: str = ""
     interval_seconds: int | None = None  # simple interval
-    cron: str | None = None  # cron expression (future)
+    cron: str | None = None  # cron expression
     enabled: bool = True
+    # Execution history: the API used to expose only the schedule (intent), so "did it fire" could only
+    #   be answered by reading the bus log. These fields make it a value you can read.
+    last_run: str | None = None      # ISO-8601 UTC of the last fire
+    run_count: int = 0
 
 
 class ScheduleStore:
@@ -406,6 +415,11 @@ async def scheduler_loop():
                     )
                     await send_message(msg)
                     logger.info("Schedule fired: %s -> %s", entry.name, entry.to)
+                    # Recorded after the send, so last_run means "it went out", not "it was attempted".
+                    entry.last_run = now_dt.isoformat()
+                    entry.run_count += 1
+                    if STORE:
+                        STORE.upsert(entry)
         except Exception:
             logger.exception("Scheduler loop error")
         await asyncio.sleep(1)
@@ -442,16 +456,21 @@ def _federation_poll_thread():
     logger.info("Federation poll thread started (peers=%s)", peers)
     if not peers:
         return
+    # Accumulate every local agent name we ever see and always poll the peer for the whole set.
+    # Local peer registrations expire on a short TTL but only re-HELO infrequently, so gating the
+    # poll on *currently-registered* peers dropped inbound federated messages whenever a peer had
+    # momentarily expired. Seed from config (federation_local_agents) so it also works from a cold
+    # start, before any local HELO has arrived.
+    known_local = {str(n).strip() for n in CONFIG.get("federation_local_agents", []) if str(n).strip()}
     while True:
         try:
-            local_names = [
-                p["name"] for p in ROUTING_TABLE.list_peers()
-                if p.get("bus_origin") == "local"
-            ]
-            if not local_names:
+            for p in ROUTING_TABLE.list_peers():
+                if p.get("bus_origin") == "local":
+                    known_local.add(p["name"])
+            if not known_local:
                 time.sleep(3)
                 continue
-            agents_param = ",".join(local_names)
+            agents_param = ",".join(sorted(known_local))
             for peer_url in peers:
                 try:
                     resp = _req.get(
