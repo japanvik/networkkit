@@ -120,7 +120,7 @@ def _process_helo_ack(message: Message) -> None:
 # ── Config ──────────────────────────────────────────────────────────
 
 DEFAULT_CONFIG = {
-    "host": "0.0.0.0",
+    "host": "127.0.0.1",  # kiro 2026-11-03: loopback by default (the bus has no auth)
     "port": 8000,
     "zmq_port": 5555,
     "auth_token": "",
@@ -636,13 +636,15 @@ def main():
     logger.setLevel(getattr(logging, CONFIG.get("log_level", "INFO").upper(), logging.INFO))
 
     zmq_port = int(CONFIG.get("zmq_port", 5555))
-    publisher.bind(f"tcp://*:{zmq_port}")
+    # kiro 2026-11-03: follow the HTTP host so a loopback bus does not expose ZMQ (was always tcp://*).
+    _zh = CONFIG.get("host", "127.0.0.1")
+    publisher.bind(f"tcp://{'*' if _zh in ('0.0.0.0', '') else _zh}:{zmq_port}")
 
     data_dir = Path(CONFIG.get("data_dir", "data"))
     data_dir.mkdir(parents=True, exist_ok=True)
     STORE = ScheduleStore(data_dir / "schedules.json")
 
-    host = CONFIG.get("host", "0.0.0.0")
+    host = CONFIG.get("host", "127.0.0.1")
     port = int(CONFIG.get("port", 8000))
     logger.info("NetworkKit databus starting host=%s port=%s zmq=%s auth=%s",
                 host, port, zmq_port, "enabled" if CONFIG.get("auth_token") else "disabled")
