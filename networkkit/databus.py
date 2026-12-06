@@ -120,12 +120,14 @@ def _process_helo_ack(message: Message) -> None:
 # ── Config ──────────────────────────────────────────────────────────
 
 DEFAULT_CONFIG = {
-    "host": "0.0.0.0",
+    "host": "127.0.0.1",  # loopback by default: the bus has no auth unless auth_token is set
     "port": 8000,
     "zmq_port": 5555,
     "auth_token": "",
     "data_dir": str(Path.home() / ".local" / "share" / "networkkit"),
     "log_level": "INFO",
+    "federation_peers": [],  # list of HTTP URLs for federated buses
+    "federation_local_agents": [],  # agent names to always pull from peers (survives TTL expiry)
 }
 
 
@@ -150,6 +152,14 @@ def load_config() -> dict[str, Any]:
         for k in ("host", "port", "zmq_port", "auth_token", "data_dir", "log_level"):
             if k in server:
                 cfg[k] = server[k]
+        if "federation_peers" in file_cfg:
+            cfg["federation_peers"] = file_cfg["federation_peers"]
+        elif "federation_peers" in server:
+            cfg["federation_peers"] = server["federation_peers"]
+        if "federation_local_agents" in file_cfg:
+            cfg["federation_local_agents"] = file_cfg["federation_local_agents"]
+        elif "federation_local_agents" in server:
+            cfg["federation_local_agents"] = server["federation_local_agents"]
         logger.info("Config loaded from %s", path)
     # Env overrides
     for k, env_key in [("host", "NETWORKKIT_HOST"), ("port", "NETWORKKIT_PORT"),
@@ -175,11 +185,95 @@ async def send_message(message: Message):
             message.created_at = datetime.datetime.now().isoformat()
         if message.message_type == MessageType.SYSTEM.value:
             _process_helo_ack(message)
-        publisher.send_json(message.model_dump())
+        # Strip federated: prefix before publishing to local subscribers
+        # (federation is a routing concern, agents should not see it)
+        is_federated = message.source.startswith("federated:")
+        publish_msg = message.model_copy()
+        if is_federated:
+            publish_msg.source = message.source.removeprefix("federated:")
+        data = publish_msg.model_dump()
+        publisher.send_json(data, flags=zmq.NOBLOCK)
+        logger.debug("ZMQ published: %s→%s type=%s", data.get("source"), data.get("to"), data.get("message_type"))
+        # Federation: buffer messages for non-local peers (use original source for loop prevention)
+        _federation_outbox_maybe_enqueue(message)
         return {"status": "success"}
     except Exception as e:
         logger.error("Error sending message: %s", e)
         return {"status": "error"}
+
+
+# ── Federation Outbox (pull-based) ──────────────────────────────────
+# Messages for non-local peers are buffered here.
+# Remote buses poll GET /federation/outbox?for=agent1,agent2 to collect them.
+
+_federation_outbox: list[dict] = []
+_FEDERATION_OUTBOX_MAX = 200
+
+
+def _federation_outbox_maybe_enqueue(message: Message) -> None:
+    """Buffer message if target is not a local peer (for federation polling)."""
+    if not CONFIG.get("federation_peers"):
+        return
+    # Don't re-PUSH federated messages (loop prevention) -- but DO buffer them for pull when the target
+    # is not local here: two leaf buses federated through this one can only reach each other through
+    # this outbox (without it, leaf-to-leaf messages were dropped).
+    # Stored without the prefix: the outbox GET adds "federated:" once when a remote bus pulls it.
+    if message.source.startswith("federated:"):
+        to = (message.to or "").strip()
+        if message.message_type == MessageType.SYSTEM.value or not to or to.upper() == "ALL":
+            return
+        local_peer = ROUTING_TABLE.get_peer(to.lower())
+        if local_peer and local_peer.bus_origin == "local":
+            return
+        relay = message.model_dump()
+        relay["source"] = message.source.removeprefix("federated:")
+        _federation_outbox.append(relay)
+        if len(_federation_outbox) > _FEDERATION_OUTBOX_MAX:
+            _federation_outbox.pop(0)
+        return
+    # Don't buffer HELO/ACK
+    if message.message_type == MessageType.SYSTEM.value:
+        try:
+            p = json.loads(message.content)
+            if p.get("type") in ("HELO", "ACK"):
+                return
+        except (json.JSONDecodeError, TypeError):
+            pass
+    # Don't buffer broadcasts
+    to = (message.to or "").strip()
+    if not to or to.upper() == "ALL":
+        return
+    # Agents this bus hosts by config are local even while their HELO has lapsed. Without this, a lapsed
+    # local target was pushed to the peer, and once the peer relayed federated messages the poll pulled
+    # it straight back (every message twice).
+    if to.lower() in {str(n).strip().lower() for n in CONFIG.get("federation_local_agents", [])}:
+        return
+    # Only buffer if target is NOT a local peer
+    local_peer = ROUTING_TABLE.get_peer(to.lower())
+    if local_peer and local_peer.bus_origin == "local":
+        return
+    # Enqueue for pull-based federation (remote polls us)
+    _federation_outbox.append(message.model_dump())
+    if len(_federation_outbox) > _FEDERATION_OUTBOX_MAX:
+        _federation_outbox.pop(0)
+    # Also push directly to federation peers (for when they can't poll us)
+    import threading
+    payload = message.model_dump()
+    payload["source"] = f"federated:{message.source}"
+    for peer_url in CONFIG.get("federation_peers", []):
+        threading.Thread(
+            target=_federation_push, args=(peer_url, payload), daemon=True
+        ).start()
+
+
+def _federation_push(peer_url: str, payload: dict) -> None:
+    """Push a message to a federation peer (fire-and-forget)."""
+    try:
+        import requests as _req
+        _req.post(f"{peer_url}/data", json=payload, timeout=5)
+        logger.info("Federation push → %s [%s→%s]", peer_url, payload.get("source", "?"), payload.get("to", "?"))
+    except Exception:
+        pass  # Silent fail — outbox is the backup
 
 
 # ── Auth ────────────────────────────────────────────────────────────
@@ -200,8 +294,12 @@ class ScheduleEntry(BaseModel):
     message_type: str = "SYSTEM"
     content: str = ""
     interval_seconds: int | None = None  # simple interval
-    cron: str | None = None  # cron expression (future)
+    cron: str | None = None  # cron expression
     enabled: bool = True
+    # Execution history: the API used to expose only the schedule (intent), so "did it fire" could only
+    #   be answered by reading the bus log. These fields make it a value you can read.
+    last_run: str | None = None      # ISO-8601 UTC of the last fire
+    run_count: int = 0
 
 
 class ScheduleStore:
@@ -295,17 +393,36 @@ def _cron_matches_now(cron_expr: str, now: datetime.datetime) -> bool:
 
 
 STORE: ScheduleStore | None = None
+STARTUP_GRACE_S = 150   # longer than a bridge's ZMQ silent-death reconnect (120 s)
+
+
+def _parse_utc(ts):
+    """entry.last_run (ISO-8601) -> aware UTC datetime, or None if missing/unparseable."""
+    if not ts:
+        return None
+    try:
+        d = datetime.datetime.fromisoformat(str(ts))
+        return d if d.tzinfo else d.replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None
 
 # ── Scheduler Loop ──────────────────────────────────────────────────
 
 async def scheduler_loop():
     """Run scheduled messages based on interval or cron."""
-    last_run: dict[str, float] = {}
+    # Intervals used to be measured on the event-loop clock,
+    #   which is MONOTONIC and does not advance while macOS sleeps, against an in-memory last_run that
+    #   started at 0 each process. So a 4 h heartbeat needed 4 h of AWAKE time, and every restart fired
+    #   everything at once -- before the bridges had reconnected (their ZMQ silent-death timer is 120 s),
+    #   so that first fire was published to nobody and lost. Now: wall-clock time against the PERSISTED
+    #   entry.last_run (sleep counts; an overdue tick fires once on wake, no catch-up burst), and nothing
+    #   interval-based fires during the first STARTUP_GRACE_S after start.
+    started = datetime.datetime.now(datetime.timezone.utc)
     last_cron_minute: dict[str, str] = {}  # track last fired minute to avoid double-fire
     while True:
         try:
-            now_mono = asyncio.get_event_loop().time()
             now_dt = datetime.datetime.now(datetime.timezone.utc)
+            in_grace = (now_dt - started).total_seconds() < STARTUP_GRACE_S
             now_minute_key = now_dt.strftime("%Y%m%d%H%M")
             if STORE:
                 for entry in list(STORE.schedules.values()):
@@ -313,8 +430,10 @@ async def scheduler_loop():
                         continue
                     should_fire = False
                     if entry.interval_seconds:
-                        last = last_run.get(entry.name, 0)
-                        if now_mono - last >= entry.interval_seconds:
+                        if in_grace:
+                            continue
+                        last = _parse_utc(entry.last_run)
+                        if last is None or (now_dt - last).total_seconds() >= entry.interval_seconds:
                             should_fire = True
                     elif entry.cron:
                         matches = _cron_matches_now(entry.cron, now_dt)
@@ -323,7 +442,6 @@ async def scheduler_loop():
                             should_fire = True
                     if not should_fire:
                         continue
-                    last_run[entry.name] = now_mono
                     last_cron_minute[entry.name] = now_minute_key
                     content = entry.content
                     if content == "time":
@@ -336,6 +454,11 @@ async def scheduler_loop():
                     )
                     await send_message(msg)
                     logger.info("Schedule fired: %s -> %s", entry.name, entry.to)
+                    # Recorded after the send, so last_run means "it went out", not "it was attempted".
+                    entry.last_run = now_dt.isoformat()
+                    entry.run_count += 1
+                    if STORE:
+                        STORE.upsert(entry)
         except Exception:
             logger.exception("Scheduler loop error")
         await asyncio.sleep(1)
@@ -357,7 +480,59 @@ async def peer_expiry_loop():
 async def lifespan(app: FastAPI):
     asyncio.create_task(scheduler_loop())
     asyncio.create_task(peer_expiry_loop())
+    # Start federation poll in a background thread (uses blocking requests)
+    import threading
+    t = threading.Thread(target=_federation_poll_thread, daemon=True)
+    t.start()
     yield
+
+
+def _federation_poll_thread():
+    """Poll federation peers in a background thread."""
+    import requests as _req
+    time.sleep(5)  # let peers register first
+    peers = CONFIG.get("federation_peers", [])
+    logger.info("Federation poll thread started (peers=%s)", peers)
+    if not peers:
+        return
+    # Accumulate every local agent name we ever see and always poll the peer for the whole set.
+    # Local peer registrations expire on a short TTL but only re-HELO infrequently, so gating the
+    # poll on *currently-registered* peers dropped inbound federated messages whenever a peer had
+    # momentarily expired. Seed from config (federation_local_agents) so it also works from a cold
+    # start, before any local HELO has arrived.
+    known_local = {str(n).strip() for n in CONFIG.get("federation_local_agents", []) if str(n).strip()}
+    while True:
+        try:
+            for p in ROUTING_TABLE.list_peers():
+                if p.get("bus_origin") == "local":
+                    known_local.add(p["name"])
+            if not known_local:
+                time.sleep(3)
+                continue
+            agents_param = ",".join(sorted(known_local))
+            for peer_url in peers:
+                try:
+                    resp = _req.get(
+                        f"{peer_url}/federation/outbox",
+                        params={"for": agents_param},
+                        timeout=3,
+                    )
+                    if resp.status_code == 200:
+                        for msg_data in resp.json().get("messages", []):
+                            try:
+                                msg = Message(**msg_data)
+                                # Strip federated: prefix — agents see clean source names
+                                if msg.source.startswith("federated:"):
+                                    msg.source = msg.source.removeprefix("federated:")
+                                publisher.send_json(msg.model_dump())
+                                logger.info("Federation poll ← %s [%s→%s]", peer_url, msg.source, msg.to)
+                            except Exception:
+                                logger.warning("Federation poll: invalid message from %s", peer_url)
+                except Exception as e:
+                    logger.debug("Federation poll failed for %s: %s", peer_url, e)
+        except Exception:
+            logger.exception("Federation poll thread error")
+        time.sleep(3)
 
 
 app = FastAPI(lifespan=lifespan)
@@ -443,6 +618,30 @@ async def run_schedule(name: str, request: Request):
     return {"status": "sent", "name": name}
 
 
+@app.get("/federation/outbox")
+async def federation_outbox(request: Request):
+    """Pull-based federation: remote buses poll this to collect messages for their local peers."""
+    if not _check_auth(request):
+        return JSONResponse({"status": "error", "detail": "unauthorized"}, status_code=401)
+    agents = request.query_params.get("for", "").strip()
+    if not agents:
+        return {"messages": []}
+    agent_set = {a.strip().lower() for a in agents.split(",") if a.strip()}
+    # Collect matching messages and remove from outbox
+    matched = []
+    remaining = []
+    for msg in _federation_outbox:
+        to = (msg.get("to") or "").strip().lower()
+        if to in agent_set:
+            msg["source"] = f"federated:{msg.get('source', 'unknown')}"
+            matched.append(msg)
+        else:
+            remaining.append(msg)
+    _federation_outbox.clear()
+    _federation_outbox.extend(remaining)
+    return {"messages": matched}
+
+
 # ── Entrypoint ──────────────────────────────────────────────────────
 
 def main():
@@ -451,13 +650,15 @@ def main():
     logger.setLevel(getattr(logging, CONFIG.get("log_level", "INFO").upper(), logging.INFO))
 
     zmq_port = int(CONFIG.get("zmq_port", 5555))
-    publisher.bind(f"tcp://*:{zmq_port}")
+    # Follow the HTTP host so a loopback bus does not expose ZMQ (was always tcp://*).
+    _zh = CONFIG.get("host", "127.0.0.1")
+    publisher.bind(f"tcp://{'*' if _zh in ('0.0.0.0', '') else _zh}:{zmq_port}")
 
     data_dir = Path(CONFIG.get("data_dir", "data"))
     data_dir.mkdir(parents=True, exist_ok=True)
     STORE = ScheduleStore(data_dir / "schedules.json")
 
-    host = CONFIG.get("host", "0.0.0.0")
+    host = CONFIG.get("host", "127.0.0.1")
     port = int(CONFIG.get("port", 8000))
     logger.info("NetworkKit databus starting host=%s port=%s zmq=%s auth=%s",
                 host, port, zmq_port, "enabled" if CONFIG.get("auth_token") else "disabled")

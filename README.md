@@ -7,10 +7,13 @@ NetworkKit is the connective tissue for multi-agent systems. Agents don't need t
 ## Features
 
 - **Message bus**: ZeroMQ pub/sub + HTTP POST ingress
-- **Scheduler**: interval and cron-based message scheduling (UTC)
+- **Federation**: pull-based bus-to-bus links over HTTP (no inbound ports needed on the leaf side)
+- **Correlation**: every message has an `id`; replies can carry `in_reply_to`
+- **Scheduler**: interval and cron-based message scheduling (UTC), wall-clock intervals that survive sleep and restarts
 - **Auth**: optional token-based access control
 - **Config**: TOML config file with env var overrides
-- **CLI**: `netkit` for daemon and schedule management
+- **CLI**: `netkit` for daemon, peers, send and schedule management
+- **Safe defaults**: binds to loopback unless you configure a host
 - **Persistence**: schedules survive restarts
 
 ## Install
@@ -24,6 +27,9 @@ pip install networkkit
 ```bash
 # Start the databus
 netkit start
+
+# Agents seen on the bus (by HELO/ACK)
+netkit peers
 
 # Check status
 netkit status
@@ -62,7 +68,7 @@ Config file is searched in order:
 
 ```toml
 [server]
-host = "0.0.0.0"
+host = "127.0.0.1"   # default: loopback only. Expose it only together with auth_token.
 port = 8000
 zmq_port = 5555
 # auth_token = "your-secret-token"
@@ -70,7 +76,38 @@ data_dir = "~/.local/share/networkkit"
 log_level = "INFO"
 ```
 
+The ZeroMQ publisher binds to the same host as the HTTP server, so a loopback bus does not expose pub/sub either.
+
 All settings can be overridden with env vars: `NETWORKKIT_HOST`, `NETWORKKIT_PORT`, `NETWORKKIT_ZMQ_PORT`, `NETWORKKIT_AUTH_TOKEN`, `NETWORKKIT_DATA_DIR`, `NETWORKKIT_LOG_LEVEL`.
+
+## Federation
+
+Buses can be linked so agents on different machines reach each other. Federation is pull-based: a bus
+buffers messages whose target is not local in an outbox, and peer buses poll `GET /federation/outbox`
+over HTTP, so only the hub needs to be reachable.
+
+```toml
+[server]
+federation_peers = ["http://hub.example:8000"]   # buses to pull from / push to
+federation_local_agents = ["agent1"]              # agents this bus hosts, even while their HELO has lapsed
+```
+
+Between buses a relayed message is marked `federated:<name>`: it is never pushed back (loop prevention),
+but it is buffered for pull when the target lives on a third bus, so two leaf buses behind one hub can talk
+to each other. Local subscribers see the plain source name; the prefix is stripped before ZeroMQ publish.
+
+### Router (two buses over ZeroMQ)
+
+For two buses that can reach each other's ZeroMQ ports, the router subscribes to both and forwards each
+message to the bus where its target lives, using each bus's routing table (agents seen by HELO/ACK):
+
+```bash
+python -m networkkit.router --local tcp://127.0.0.1:5555 --local-http http://127.0.0.1:8000 \
+                            --remote tcp://127.0.0.1:5556 --remote-http http://127.0.0.1:8001
+```
+
+`--local-agents` / `--remote-agents` are fallbacks for when a routing table cannot be read. Across machines,
+pull federation (above) is simpler: only the hub has to be reachable.
 
 ## Message Types
 
@@ -95,6 +132,8 @@ All endpoints accept an optional `X-NetworkKit-Token` header when auth is enable
 | `POST` | `/schedules` | Create/update a schedule |
 | `DELETE` | `/schedules/{name}` | Remove a schedule |
 | `POST` | `/schedules/{name}/run` | Trigger a schedule immediately |
+| `GET` | `/peers` | Agents seen recently (by HELO/ACK, with a TTL) |
+| `GET` | `/federation/outbox?for=a,b` | Messages buffered for agents on other buses |
 
 ### Message format
 
@@ -103,9 +142,14 @@ All endpoints accept an optional `X-NetworkKit-Token` header when auth is enable
   "source": "agent1",
   "to": "agent2",
   "content": "hello",
-  "message_type": "CHAT"
+  "message_type": "CHAT",
+  "id": "3f2a9c1e",
+  "in_reply_to": null
 }
 ```
+
+`id` is assigned when missing (8 hex characters); set `in_reply_to` to the `id` you are answering. `netkit send` defaults to
+`CHAT`, turns a literal `\n` into a newline, and wraps plain text as `{"text": "..."}`.
 
 ### Schedule format
 
@@ -121,6 +165,11 @@ All endpoints accept an optional `X-NetworkKit-Token` header when auth is enable
 ```
 
 Interval supports: `30s`, `5m`, `1h`, `1d` or raw seconds. Cron uses standard 5-field UTC expressions (minute hour day month weekday, 0=Sunday).
+
+`netkit schedule list` also shows `last_run` (UTC, set after the message went out) and `run_count`, so you can
+see whether a schedule actually fired. Intervals are measured in wall-clock time against the saved `last_run`:
+time asleep counts, an overdue schedule fires once on wake, and nothing interval-based fires during the first
+150 s after start (so subscribers can reconnect first).
 
 ## Python API
 
@@ -152,6 +201,13 @@ await receiver.start()
 - Schedules: `~/.local/share/networkkit/schedules.json`
 - PID: `~/.local/share/networkkit/databus.pid`
 - Log: `~/.local/share/networkkit/databus.log`
+
+## Upgrading from 0.1
+
+- The bus now binds to `127.0.0.1` by default (was `0.0.0.0`), and ZeroMQ follows the HTTP host. If other
+  machines connect to your bus directly, set `host` in `networkkit.toml` (ideally with `auth_token`), or link
+  the buses with federation instead.
+- `netkit send` now defaults to `CHAT` (was `INFO`).
 
 ## License
 

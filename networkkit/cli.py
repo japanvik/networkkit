@@ -166,7 +166,13 @@ def cmd_peers(args):
 # ── Send command ────────────────────────────────────────────────────
 
 def cmd_send(args):
-    body = {"source": args.source, "to": args.to, "content": args.content, "message_type": args.type}
+    text = args.content.replace("\\n", "\n")
+    # Auto-wrap plain text in JSON envelope (bus expects {"text": ...})
+    if not text.strip().startswith("{"):
+        content = json.dumps({"text": text}, ensure_ascii=False)
+    else:
+        content = text
+    body = {"source": args.source, "to": args.to, "content": content, "message_type": args.type}
     r = requests.post(_url("/data"), json=body, headers=_headers(), timeout=10)
     _out(r.json())
 
@@ -210,7 +216,7 @@ def main():
     send.add_argument("content", help="Message content")
     send.add_argument("--to", default="ALL")
     send.add_argument("--source", default="netkit-cli")
-    send.add_argument("--type", default="INFO")
+    send.add_argument("--type", default="CHAT")
 
     args = p.parse_args()
     dispatch = {
