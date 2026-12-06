@@ -229,6 +229,11 @@ def _federation_outbox_maybe_enqueue(message: Message) -> None:
     to = (message.to or "").strip()
     if not to or to.upper() == "ALL":
         return
+    # kiro 2026-11-02: agents this bus hosts by config are local even while their HELO has lapsed.
+    # Without this, a lapsed local target was pushed to the peer, and once the peer started relaying
+    # federated messages (Lancaster, same day) the poll pulled it straight back = every message twice.
+    if to.lower() in {str(n).strip().lower() for n in CONFIG.get("federation_local_agents", [])}:
+        return
     # Only buffer if target is NOT a local peer
     local_peer = ROUTING_TABLE.get_peer(to.lower())
     if local_peer and local_peer.bus_origin == "local":
@@ -374,17 +379,36 @@ def _cron_matches_now(cron_expr: str, now: datetime.datetime) -> bool:
 
 
 STORE: ScheduleStore | None = None
+STARTUP_GRACE_S = 150   # longer than a bridge's ZMQ silent-death reconnect (120 s)
+
+
+def _parse_utc(ts):
+    """entry.last_run (ISO-8601) -> aware UTC datetime, or None if missing/unparseable."""
+    if not ts:
+        return None
+    try:
+        d = datetime.datetime.fromisoformat(str(ts))
+        return d if d.tzinfo else d.replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None
 
 # ── Scheduler Loop ──────────────────────────────────────────────────
 
 async def scheduler_loop():
     """Run scheduled messages based on interval or cron."""
-    last_run: dict[str, float] = {}
+    # ★kiro 2026-11-02 (Mirai found the 27 h gap): intervals used to be measured on the event-loop clock,
+    #   which is MONOTONIC and does not advance while macOS sleeps, against an in-memory last_run that
+    #   started at 0 each process. So a 4 h heartbeat needed 4 h of AWAKE time, and every restart fired
+    #   everything at once -- before the bridges had reconnected (their ZMQ silent-death timer is 120 s),
+    #   so that first fire was published to nobody and lost. Now: wall-clock time against the PERSISTED
+    #   entry.last_run (sleep counts; an overdue tick fires once on wake, no catch-up burst), and nothing
+    #   interval-based fires during the first STARTUP_GRACE_S after start.
+    started = datetime.datetime.now(datetime.timezone.utc)
     last_cron_minute: dict[str, str] = {}  # track last fired minute to avoid double-fire
     while True:
         try:
-            now_mono = asyncio.get_event_loop().time()
             now_dt = datetime.datetime.now(datetime.timezone.utc)
+            in_grace = (now_dt - started).total_seconds() < STARTUP_GRACE_S
             now_minute_key = now_dt.strftime("%Y%m%d%H%M")
             if STORE:
                 for entry in list(STORE.schedules.values()):
@@ -392,8 +416,10 @@ async def scheduler_loop():
                         continue
                     should_fire = False
                     if entry.interval_seconds:
-                        last = last_run.get(entry.name, 0)
-                        if now_mono - last >= entry.interval_seconds:
+                        if in_grace:
+                            continue
+                        last = _parse_utc(entry.last_run)
+                        if last is None or (now_dt - last).total_seconds() >= entry.interval_seconds:
                             should_fire = True
                     elif entry.cron:
                         matches = _cron_matches_now(entry.cron, now_dt)
@@ -402,7 +428,6 @@ async def scheduler_loop():
                             should_fire = True
                     if not should_fire:
                         continue
-                    last_run[entry.name] = now_mono
                     last_cron_minute[entry.name] = now_minute_key
                     content = entry.content
                     if content == "time":
