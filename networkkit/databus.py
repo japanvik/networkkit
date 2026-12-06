@@ -214,8 +214,22 @@ def _federation_outbox_maybe_enqueue(message: Message) -> None:
     """Buffer message if target is not a local peer (for federation polling)."""
     if not CONFIG.get("federation_peers"):
         return
-    # Don't buffer federated messages (loop prevention)
+    # Don't re-PUSH federated messages (loop prevention) -- but DO buffer them for pull when the target
+    # is not local here (kiro 2026-11-02: two leaf buses behind this one, the Mac and the Cloud Desktop,
+    # can only reach each other through this outbox; before this, Mac->CD and CD->Mac were dropped).
+    # Stored without the prefix: the outbox GET adds "federated:" once when a remote bus pulls it.
     if message.source.startswith("federated:"):
+        to = (message.to or "").strip()
+        if message.message_type == MessageType.SYSTEM.value or not to or to.upper() == "ALL":
+            return
+        local_peer = ROUTING_TABLE.get_peer(to.lower())
+        if local_peer and local_peer.bus_origin == "local":
+            return
+        relay = message.model_dump()
+        relay["source"] = message.source.removeprefix("federated:")
+        _federation_outbox.append(relay)
+        if len(_federation_outbox) > _FEDERATION_OUTBOX_MAX:
+            _federation_outbox.pop(0)
         return
     # Don't buffer HELO/ACK
     if message.message_type == MessageType.SYSTEM.value:
