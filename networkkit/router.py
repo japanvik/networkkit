@@ -6,7 +6,7 @@ Falls back to static agent lists if routing table is unavailable.
 
 Usage:
     python3 -m networkkit.router
-    python3 -m networkkit.router --local-agents sophia,kiro --remote-agents megu
+    python3 -m networkkit.router --local-agents agent1,agent2 --remote-agents agent3
 """
 
 import argparse

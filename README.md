@@ -7,10 +7,13 @@ NetworkKit is the connective tissue for multi-agent systems. Agents don't need t
 ## Features
 
 - **Message bus**: ZeroMQ pub/sub + HTTP POST ingress
-- **Scheduler**: interval and cron-based message scheduling (UTC)
+- **Federation**: pull-based bus-to-bus links over HTTP (no inbound ports needed on the leaf side)
+- **Correlation**: every message has an `id`; replies can carry `in_reply_to`
+- **Scheduler**: interval and cron-based message scheduling (UTC), wall-clock intervals that survive sleep and restarts
 - **Auth**: optional token-based access control
 - **Config**: TOML config file with env var overrides
-- **CLI**: `netkit` for daemon and schedule management
+- **CLI**: `netkit` for daemon, peers, send and schedule management
+- **Safe defaults**: binds to loopback unless you configure a host
 - **Persistence**: schedules survive restarts
 
 ## Install
@@ -62,7 +65,7 @@ Config file is searched in order:
 
 ```toml
 [server]
-host = "0.0.0.0"
+host = "127.0.0.1"   # default: loopback only. Expose it only together with auth_token.
 port = 8000
 zmq_port = 5555
 # auth_token = "your-secret-token"
@@ -70,7 +73,25 @@ data_dir = "~/.local/share/networkkit"
 log_level = "INFO"
 ```
 
+The ZeroMQ publisher binds to the same host as the HTTP server, so a loopback bus does not expose pub/sub either.
+
 All settings can be overridden with env vars: `NETWORKKIT_HOST`, `NETWORKKIT_PORT`, `NETWORKKIT_ZMQ_PORT`, `NETWORKKIT_AUTH_TOKEN`, `NETWORKKIT_DATA_DIR`, `NETWORKKIT_LOG_LEVEL`.
+
+## Federation
+
+Buses can be linked so agents on different machines reach each other. Federation is pull-based: a bus
+buffers messages whose target is not local in an outbox, and peer buses poll `GET /federation/outbox`
+over HTTP, so only the hub needs to be reachable.
+
+```toml
+[server]
+federation_peers = ["http://hub.example:8000"]   # buses to pull from / push to
+federation_local_agents = ["agent1"]              # agents this bus hosts, even while their HELO has lapsed
+```
+
+Messages relayed from another bus arrive with source `federated:<name>`; they are never pushed back
+(loop prevention), but they are buffered for pull when the target lives on a third bus, so two leaf
+buses behind one hub can talk to each other.
 
 ## Message Types
 
@@ -95,6 +116,8 @@ All endpoints accept an optional `X-NetworkKit-Token` header when auth is enable
 | `POST` | `/schedules` | Create/update a schedule |
 | `DELETE` | `/schedules/{name}` | Remove a schedule |
 | `POST` | `/schedules/{name}/run` | Trigger a schedule immediately |
+| `GET` | `/peers` | Agents seen recently (by HELO/ACK, with a TTL) |
+| `GET` | `/federation/outbox?for=a,b` | Messages buffered for agents on other buses |
 
 ### Message format
 
@@ -103,9 +126,14 @@ All endpoints accept an optional `X-NetworkKit-Token` header when auth is enable
   "source": "agent1",
   "to": "agent2",
   "content": "hello",
-  "message_type": "CHAT"
+  "message_type": "CHAT",
+  "id": "11720550",
+  "in_reply_to": null
 }
 ```
+
+`id` is assigned when missing; set `in_reply_to` to the `id` you are answering. `netkit send` defaults to
+`CHAT`, turns a literal `\n` into a newline, and wraps plain text as `{"text": "..."}`.
 
 ### Schedule format
 

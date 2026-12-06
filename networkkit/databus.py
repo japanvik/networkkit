@@ -120,7 +120,7 @@ def _process_helo_ack(message: Message) -> None:
 # ── Config ──────────────────────────────────────────────────────────
 
 DEFAULT_CONFIG = {
-    "host": "127.0.0.1",  # kiro 2026-11-03: loopback by default (the bus has no auth)
+    "host": "127.0.0.1",  # loopback by default: the bus has no auth unless auth_token is set
     "port": 8000,
     "zmq_port": 5555,
     "auth_token": "",
@@ -215,8 +215,8 @@ def _federation_outbox_maybe_enqueue(message: Message) -> None:
     if not CONFIG.get("federation_peers"):
         return
     # Don't re-PUSH federated messages (loop prevention) -- but DO buffer them for pull when the target
-    # is not local here (kiro 2026-11-02: two leaf buses behind this one, the Mac and the Cloud Desktop,
-    # can only reach each other through this outbox; before this, Mac->CD and CD->Mac were dropped).
+    # is not local here: two leaf buses federated through this one can only reach each other through
+    # this outbox (without it, leaf-to-leaf messages were dropped).
     # Stored without the prefix: the outbox GET adds "federated:" once when a remote bus pulls it.
     if message.source.startswith("federated:"):
         to = (message.to or "").strip()
@@ -243,9 +243,9 @@ def _federation_outbox_maybe_enqueue(message: Message) -> None:
     to = (message.to or "").strip()
     if not to or to.upper() == "ALL":
         return
-    # kiro 2026-11-02: agents this bus hosts by config are local even while their HELO has lapsed.
-    # Without this, a lapsed local target was pushed to the peer, and once the peer started relaying
-    # federated messages (Lancaster, same day) the poll pulled it straight back = every message twice.
+    # Agents this bus hosts by config are local even while their HELO has lapsed. Without this, a lapsed
+    # local target was pushed to the peer, and once the peer relayed federated messages the poll pulled
+    # it straight back (every message twice).
     if to.lower() in {str(n).strip().lower() for n in CONFIG.get("federation_local_agents", [])}:
         return
     # Only buffer if target is NOT a local peer
@@ -410,7 +410,7 @@ def _parse_utc(ts):
 
 async def scheduler_loop():
     """Run scheduled messages based on interval or cron."""
-    # ★kiro 2026-11-02 (Mirai found the 27 h gap): intervals used to be measured on the event-loop clock,
+    # Intervals used to be measured on the event-loop clock,
     #   which is MONOTONIC and does not advance while macOS sleeps, against an in-memory last_run that
     #   started at 0 each process. So a 4 h heartbeat needed 4 h of AWAKE time, and every restart fired
     #   everything at once -- before the bridges had reconnected (their ZMQ silent-death timer is 120 s),
@@ -650,7 +650,7 @@ def main():
     logger.setLevel(getattr(logging, CONFIG.get("log_level", "INFO").upper(), logging.INFO))
 
     zmq_port = int(CONFIG.get("zmq_port", 5555))
-    # kiro 2026-11-03: follow the HTTP host so a loopback bus does not expose ZMQ (was always tcp://*).
+    # Follow the HTTP host so a loopback bus does not expose ZMQ (was always tcp://*).
     _zh = CONFIG.get("host", "127.0.0.1")
     publisher.bind(f"tcp://{'*' if _zh in ('0.0.0.0', '') else _zh}:{zmq_port}")
 

@@ -190,10 +190,10 @@ def main():
 
     # Bridge
     br = sub.add_parser("bridge", help="Bridge two databus instances")
-    br.add_argument("--remote", default="tcp://192.168.0.103:5555", help="Remote ZMQ address")
-    br.add_argument("--remote-http", default="http://192.168.0.103:8000", help="Remote HTTP API")
-    br.add_argument("--local-agents", default="sophia", help="Comma-separated local agent names")
-    br.add_argument("--remote-agents", default="megu", help="Comma-separated remote agent names")
+    br.add_argument("--remote", default="tcp://127.0.0.1:5555", help="Remote ZMQ address")
+    br.add_argument("--remote-http", default="http://127.0.0.1:8000", help="Remote HTTP API")
+    br.add_argument("--local-agents", default="agent1", help="Comma-separated local agent names")
+    br.add_argument("--remote-agents", default="agent2", help="Comma-separated remote agent names")
 
     args = p.parse_args()
     dispatch = {

@@ -2,7 +2,7 @@
 # Place at ~/.config/networkkit/networkkit.toml or set NETWORKKIT_CONFIG=/path/to/file
 
 [server]
-host = "0.0.0.0"
+host = "127.0.0.1"   # loopback by default; expose only with auth_token set
 port = 8000
 zmq_port = 5555
 # auth_token = "your-secret-token"  # uncomment to require auth
@@ -10,4 +10,4 @@ data_dir = "~/.local/share/networkkit"
 log_level = "INFO"
 
 # Schedules are managed via the API and persisted to data_dir/schedules.json
-# Use: netkit schedule add --name "heartbeat" --to megu --interval 5m --content "check"
+# Use: netkit schedule add --name "heartbeat" --to agent1 --interval 5m --content "check"
