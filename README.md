@@ -28,6 +28,9 @@ pip install networkkit
 # Start the databus
 netkit start
 
+# Agents seen on the bus (by HELO/ACK)
+netkit peers
+
 # Check status
 netkit status
 
@@ -93,6 +96,19 @@ Messages relayed from another bus arrive with source `federated:<name>`; they ar
 (loop prevention), but they are buffered for pull when the target lives on a third bus, so two leaf
 buses behind one hub can talk to each other.
 
+### Router (two buses over ZeroMQ)
+
+For two buses that can reach each other's ZeroMQ ports, the router subscribes to both and forwards each
+message to the bus where its target lives, using each bus's routing table (agents seen by HELO/ACK):
+
+```bash
+python -m networkkit.router --local tcp://127.0.0.1:5555 --local-http http://127.0.0.1:8000 \
+                            --remote tcp://127.0.0.1:5556 --remote-http http://127.0.0.1:8001
+```
+
+`--local-agents` / `--remote-agents` are fallbacks for when a routing table cannot be read. Across machines,
+pull federation (above) is simpler: only the hub has to be reachable.
+
 ## Message Types
 
 | Type | Description |
@@ -150,6 +166,11 @@ All endpoints accept an optional `X-NetworkKit-Token` header when auth is enable
 
 Interval supports: `30s`, `5m`, `1h`, `1d` or raw seconds. Cron uses standard 5-field UTC expressions (minute hour day month weekday, 0=Sunday).
 
+`netkit schedule list` also shows `last_run` (UTC, set after the message went out) and `run_count`, so you can
+see whether a schedule actually fired. Intervals are measured in wall-clock time against the saved `last_run`:
+time asleep counts, an overdue schedule fires once on wake, and nothing interval-based fires during the first
+150 s after start (so subscribers can reconnect first).
+
 ## Python API
 
 ```python
@@ -180,6 +201,13 @@ await receiver.start()
 - Schedules: `~/.local/share/networkkit/schedules.json`
 - PID: `~/.local/share/networkkit/databus.pid`
 - Log: `~/.local/share/networkkit/databus.log`
+
+## Upgrading from 0.1
+
+- The bus now binds to `127.0.0.1` by default (was `0.0.0.0`), and ZeroMQ follows the HTTP host. If other
+  machines connect to your bus directly, set `host` in `networkkit.toml` (ideally with `auth_token`), or link
+  the buses with federation instead.
+- `netkit send` now defaults to `CHAT` (was `INFO`).
 
 ## License
 

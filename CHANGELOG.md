@@ -7,8 +7,7 @@
   (`GET /federation/outbox`). Relayed messages are tagged `federated:<name>`, never re-pushed, and still
   buffered for a third bus, so leaf buses behind one hub reach each other.
 - `federation_local_agents`: agents a bus hosts stay local even while their HELO has lapsed.
-- Dynamic routing table and the bus-to-bus router (`python -m networkkit.router`), with a mailbox-directory
-  delivery mode for harnesses.
+- Dynamic routing table and the bus-to-bus router (`python -m networkkit.router`).
 - Message correlation: `id` on every message and optional `in_reply_to`.
 - `netkit peers`; `GET /peers`.
 - Scheduler records `last_run` and `run_count`.
