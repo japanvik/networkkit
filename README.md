@@ -92,9 +92,9 @@ federation_peers = ["http://hub.example:8000"]   # buses to pull from / push to
 federation_local_agents = ["agent1"]              # agents this bus hosts, even while their HELO has lapsed
 ```
 
-Messages relayed from another bus arrive with source `federated:<name>`; they are never pushed back
-(loop prevention), but they are buffered for pull when the target lives on a third bus, so two leaf
-buses behind one hub can talk to each other.
+Between buses a relayed message is marked `federated:<name>`: it is never pushed back (loop prevention),
+but it is buffered for pull when the target lives on a third bus, so two leaf buses behind one hub can talk
+to each other. Local subscribers see the plain source name; the prefix is stripped before ZeroMQ publish.
 
 ### Router (two buses over ZeroMQ)
 
@@ -143,12 +143,12 @@ All endpoints accept an optional `X-NetworkKit-Token` header when auth is enable
   "to": "agent2",
   "content": "hello",
   "message_type": "CHAT",
-  "id": "11720550",
+  "id": "3f2a9c1e",
   "in_reply_to": null
 }
 ```
 
-`id` is assigned when missing; set `in_reply_to` to the `id` you are answering. `netkit send` defaults to
+`id` is assigned when missing (8 hex characters); set `in_reply_to` to the `id` you are answering. `netkit send` defaults to
 `CHAT`, turns a literal `\n` into a newline, and wraps plain text as `{"text": "..."}`.
 
 ### Schedule format
