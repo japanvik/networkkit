@@ -166,15 +166,32 @@ def cmd_peers(args):
 # ── Send command ────────────────────────────────────────────────────
 
 def cmd_send(args):
-    text = args.content.replace("\\n", "\n")
-    # Auto-wrap plain text in JSON envelope (bus expects {"text": ...})
-    if not text.strip().startswith("{"):
-        content = json.dumps({"text": text}, ensure_ascii=False)
+    from networkkit import client
+
+    def usage(msg):
+        print(f"netkit send: {msg}", file=sys.stderr)
+        sys.exit(2)
+
+    if args.file:
+        try:
+            with open(args.file, encoding="utf-8") as fh:
+                text = fh.read()
+        except OSError as exc:
+            usage(f"cannot read {args.file}: {exc}")
+    elif args.content is None or args.content == "-":
+        if args.content is None and sys.stdin.isatty():
+            usage("no message body (give text, '-' or -f FILE, or pipe it on stdin)")
+        text = sys.stdin.read()
     else:
-        content = text
-    body = {"source": args.source, "to": args.to, "content": content, "message_type": args.type}
-    r = requests.post(_url("/data"), json=body, headers=_headers(), timeout=10)
-    _out(r.json())
+        text = args.content.replace("\\n", "\n")  # argv body only
+
+    try:
+        client.send(args.to, text, source=args.source, type=args.type,
+                    id=args.id, reply_to=args.reply_to)
+    except client.SendError as exc:
+        print(f"netkit send: {exc}", file=sys.stderr)
+        sys.exit(2 if exc.usage else 1)
+    print(f"sent -> {args.to} ({len(text.encode('utf-8'))} bytes)")
 
 
 # ── Main ────────────────────────────────────────────────────────────
@@ -213,10 +230,13 @@ def main():
 
     # Send
     send = sub.add_parser("send", help="Send a message to the bus")
-    send.add_argument("content", help="Message content")
-    send.add_argument("--to", default="ALL")
-    send.add_argument("--source", default="netkit-cli")
+    send.add_argument("content", nargs="?", default=None, help="Message content ('-' or omitted = stdin)")
+    send.add_argument("-f", "--file", help="Read the message body from FILE")
+    send.add_argument("--to", required=True, help="Target agent (use ALL to broadcast)")
+    send.add_argument("--source", default=None, help="Sender (default: $AGENT_NAME)")
     send.add_argument("--type", default="CHAT")
+    send.add_argument("--id", default=None, help="Message id")
+    send.add_argument("--reply-to", dest="reply_to", default=None, help="Id of the message being answered")
 
     args = p.parse_args()
     dispatch = {

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.1 (unreleased)
+
+### Added
+- `networkkit.client.send()`: a plain (sync) function for scripts and daemons, raising `SendError`
+  (`usage=True` for caller mistakes). `netkit send` is built on it.
+- `netkit send` reads the body from stdin (`-` or no argument) or `-f FILE`, byte for byte.
+- `netkit send --id` and `--reply-to` (sets `in_reply_to`).
+
+### Changed
+- `netkit send --to` is required (was `ALL`); `--source` defaults to `AGENT_NAME` and otherwise fails
+  (was `netkit-cli`).
+- `netkit send` exits 0 only when the bus reports success, 2 for usage errors, 1 for bus/connection
+  failures, and prints `sent -> <to> (<n> bytes)`.
+- The literal `\n` to newline conversion applies only to an argv body.
+
 ## 0.2.0 (unreleased)
 
 ### Added

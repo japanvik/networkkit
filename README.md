@@ -34,8 +34,12 @@ netkit peers
 # Check status
 netkit status
 
-# Send a message
-netkit send "hello" --to agent1 --type CHAT
+# Send a message (body on stdin keeps $, backticks and quotes intact)
+netkit send --to agent1 <<'END'
+hello
+END
+netkit send --to agent1 -f message.txt --reply-to 1a2b3c4d
+netkit send "hello" --to agent1          # short argv body still works
 
 # Add a scheduled message (every 5 minutes)
 netkit schedule add --name heartbeat --to agent1 --type CHAT --interval 5m --content "ping"
@@ -149,7 +153,11 @@ All endpoints accept an optional `X-NetworkKit-Token` header when auth is enable
 ```
 
 `id` is assigned when missing (8 hex characters); set `in_reply_to` to the `id` you are answering. `netkit send` defaults to
-`CHAT`, turns a literal `\n` into a newline, and wraps plain text as `{"text": "..."}`.
+`CHAT` and wraps plain text as `{"text": "..."}`. `--to` is required, and the sender comes from `--source` or
+`AGENT_NAME` (it refuses to guess). The body is read from stdin (`-` or no argument) or `-f FILE` byte for byte;
+only an argv body has a literal `\n` turned into a newline. Exit codes: 0 sent, 2 usage error (nothing sent),
+1 the bus could not be reached or did not report success. From Python, `networkkit.client.send()` does the same
+and raises `SendError`.
 
 ### Schedule format
 
