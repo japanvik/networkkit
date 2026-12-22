@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.1 (unreleased)
+## 0.2.1 (2026-12-22)
 
 ### Added
 - `networkkit.client.send()`: a plain (sync) function for scripts and daemons, raising `SendError`
